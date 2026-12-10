@@ -66,14 +66,18 @@ check("subnet", subnet_check)
 check("A1 limits", limit_check)
 check("storage", storage_check)
 
-# smallest first: small slots free up far more often, and an A1 server can be resized up to 4/24 later
-sizes = [(1, 6), (2, 12), (4, 24)]
-deadline = time.time() + 290
-gap = 15  # seconds between requests; Oracle answers 429 when it is shorter
+# smallest first: 1 OCPU/6 GB lands far more often (and an A1 server can be resized up to 4/24 later), so it is
+# asked for in every domain every round; the bigger sizes get one round in four
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "1500"))
+deadline = time.time() + RUN_SECONDS
+gap, tries, rnd = 20, 0, 0  # seconds between requests: Oracle answers 429 (per tenant) when they come faster
 while time.time() < deadline:
+    sizes = [(1, 6)] + ([(2, 12), (4, 24)] if rnd % 4 == 3 else [])
+    rnd += 1
     for o, m in sizes:
         for ad in ads:
             if time.time() > deadline: break
+            tries += 1
             try:
                 r = compute.launch_instance(oci.core.models.LaunchInstanceDetails(
                     availability_domain=ad, compartment_id=T, display_name="saxon", shape=SHAPE,
@@ -83,7 +87,11 @@ while time.time() < deadline:
                     metadata={"ssh_authorized_keys": os.environ["SSH_PUBKEY"].strip()}), retry_strategy=NO_RETRY)
                 done({"id": r.data.id, "size": f"{o}/{m}", "ad": ad[-4:]})
             except oci.exceptions.ServiceError as e:
-                print(f"{o} OCPU/{m} GB {ad[-4:]}: {e.status} {e.code} {clean(e.message)}", flush=True)
-                if e.status == 429: gap = min(60, gap + 10); time.sleep(gap); continue
+                # slow down on 429, creep back toward 15s while Oracle accepts the pace
+                gap = min(60, int(gap * 1.5)) if e.status == 429 else max(15, gap - 1)
+                print(f"{o} OCPU/{m} GB {ad[-4:]}: {e.status} {e.code} {clean(e.message)} (next in {gap}s)", flush=True)
+            except Exception as e:  # network blips must not end the run
+                print(f"{o} OCPU/{m} GB {ad[-4:]}: {type(e).__name__} {clean(e)}", flush=True)
             time.sleep(gap)
+print(f"{tries} requests this run")
 print("no capacity this run")
